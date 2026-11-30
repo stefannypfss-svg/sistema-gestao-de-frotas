@@ -5,7 +5,7 @@ import { Download, X, Clock, AlertTriangle, ChevronDown, ArrowUp, ArrowDown, Arr
 import { Equipment, EquipamentoObra, DisponibilidadeRecord, DisponibilidadeStatus, TipoManutencao, SistemaManutencao, SituacaoEquipamento, EventoManutencao } from '../../types';
 import { Collection } from '../../hooks/useCollection';
 import { useDisponibilidadeLazy } from '../../hooks/useDisponibilidadeLazy';
-import { fetchUltimosRegistros, fetchUltimoRegistroAntes, disponibilidadeRepository } from '../../services';
+import { fetchUltimosRegistros, fetchUltimoRegistroAntes } from '../../services';
 import { useEventosManutencaoTodos } from '../../hooks/useEventosManutencaoTodos';
 import { construirInfoExclusao, diaMDeveDescontar } from '../../domain/forecast';
 import {
@@ -15,6 +15,7 @@ import {
   salvarHorarioDia,
   liberarApartirDeAmanha,
   eventoSeriaDeletado,
+  preencherDiasAutomaticos,
 } from '../../services/manutencaoReconciliation';
 import { useAuth } from '../../hooks/useAuth';
 import { recordChange } from '../../lib/lastChange';
@@ -271,17 +272,18 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
             // loop nunca rodar se a página fosse aberta antes do meio-dia —
             // "hoje às 12h" > "agora, 08h", então "hoje" nunca era preenchido
             // até alguém abrir o sistema à tarde.
+            const faltantes: string[] = [];
             for (
               let day = addDays(new Date(ultimo.data + 'T12:00:00'), 1);
               format(day, 'yyyy-MM-dd') <= TODAY_STR;
               day = addDays(day, 1)
             ) {
-              const dayStr = format(day, 'yyyy-MM-dd');
-              // Escreve direto pelo repository, não pelo `disponibilidade.create` —
-              // esse último dispara recordChange, e preenchimento automático não é
-              // uma edição de usuário (mesma regra já aplicada ao backfill).
-              await disponibilidadeRepository.create({ id: `${prefixo}||${dayStr}`, prefixo, data: dayStr, status: ultimo.status });
+              faltantes.push(format(day, 'yyyy-MM-dd'));
             }
+            // Não passa pelo `disponibilidade.create` — esse último dispara
+            // recordChange, e preenchimento automático não é uma edição de
+            // usuário (mesma regra já aplicada ao backfill).
+            await preencherDiasAutomaticos(ultimo, faltantes);
           } catch (e) {
             console.error(`[Disponibilidade] auto-copy falhou para ${prefixo} — dias não preenchidos.`, e);
             houveFalha = true;
