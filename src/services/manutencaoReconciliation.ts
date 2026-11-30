@@ -435,6 +435,90 @@ export async function reconciliarM(input: ReconciliarMInput): Promise<{ eventoId
   return { eventoId: eventoFinal.id, truncado };
 }
 
+/* ── Preenchimento automático — repete o último status nos dias sem registro ── */
+
+/** Estica o evento até `dataFim`. Não mexe em `updatedAt`: ele marca a última
+ * ação de alguém, e é dele que sai o alerta "há X dias sem atualização". */
+function estenderEvento(evento: EventoManutencao, dataFim: string): EventoManutencao {
+  return {
+    ...evento,
+    dataFim,
+    diasParados: diffDias(evento.dataInicio, dataFim) + 1,
+    // O novo último dia não tem `horaFim`, então as horas voltam a ser parciais.
+    horasParadas: 0,
+    horasParciais: true,
+  };
+}
+
+/**
+ * Grava em `datas` (ordem crescente, posteriores a `ultimo`) o mesmo status de
+ * `ultimo`. Se `ultimo` for um dia M vinculado a um evento, os novos dias
+ * herdam o `eventoId` e o evento é estendido na mesma transação. Dia M sem
+ * vínculo (ou com evento já apagado) é copiado sem vínculo.
+ *
+ * No caminho vinculado, nunca sobrescreve um dia já gravado: se alguém lançou
+ * outro status nesse meio-tempo, a cópia para ali.
+ */
+export async function preencherDiasAutomaticos(ultimo: DisponibilidadeRecord, datas: string[]): Promise<void> {
+  const { prefixo, status } = ultimo;
+  const eventoId = status === 'M' ? ultimo.eventoId : undefined;
+  const novoDia = (data: string): DisponibilidadeRecord => ({ id: `${prefixo}||${data}`, prefixo, data, status });
+
+  if (!eventoId) {
+    for (const data of datas) await disponibilidadeRepository.create(novoDia(data));
+    return;
+  }
+
+  if (!isFirebaseConfigured) {
+    const evento = await lerEvento(eventoId);
+    let dataFim = evento?.dataFim;
+    for (const data of datas) {
+      const existente = await lerDia(prefixo, data);
+      if (existente && existente.status !== 'M') break;
+      if (existente) continue;
+      await disponibilidadeRepository.create(evento ? { ...novoDia(data), eventoId } : novoDia(data));
+      if (dataFim && data > dataFim) dataFim = data;
+    }
+    if (evento && dataFim && dataFim !== evento.dataFim) {
+      await eventoManutencaoRepository.update(eventoId, estenderEvento(evento, dataFim));
+    }
+    return;
+  }
+
+  // Em lotes por causa do limite de escritas por transação do Firestore.
+  for (let i = 0; i < datas.length; i += MAX_DIAS_BLOCO) {
+    const lote = datas.slice(i, i + MAX_DIAS_BLOCO);
+    const interrompido = await runTransaction(db, async (tx) => {
+      const eventoRef = doc(db, COLLECTIONS.eventosManutencao, eventoId);
+      const eventoSnap = await tx.get(eventoRef);
+      const evento = eventoSnap.exists() ? (eventoSnap.data() as EventoManutencao) : null;
+
+      // Transação exige todas as leituras antes da primeira escrita.
+      const aGravar: DisponibilidadeRecord[] = [];
+      let parar = false;
+      for (const data of lote) {
+        const snap = await tx.get(doc(db, COLLECTIONS.disponibilidade, `${prefixo}||${data}`));
+        if (!snap.exists()) {
+          aGravar.push(novoDia(data));
+        } else if ((snap.data() as DisponibilidadeRecord).status !== 'M') {
+          parar = true;
+          break;
+        }
+      }
+
+      for (const dia of aGravar) {
+        tx.set(doc(db, COLLECTIONS.disponibilidade, dia.id), evento ? { ...dia, eventoId } : dia);
+      }
+      const dataFim = aGravar[aGravar.length - 1]?.data;
+      if (evento && dataFim && dataFim > evento.dataFim) {
+        tx.set(eventoRef, estenderEvento(evento, dataFim));
+      }
+      return parar;
+    });
+    if (interrompido) break;
+  }
+}
+
 /* ── Requisito 6 — Limpar / trocar status: desvincula do evento ─────────── */
 
 export async function definirStatusNaoM(

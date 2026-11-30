@@ -166,9 +166,9 @@ export async function executarBackfillManutencao(prefixos: string[]): Promise<Re
       for (const bloco of blocos) {
         // "Consistente" exige que TODO dia do bloco tenha eventoId — não só
         // que os eventoId presentes sejam o mesmo. `.filter(Boolean)` por si
-        // só escondia dias sem nenhum vínculo (ex.: dias copiados pelo
-        // auto-copy da Disponibilidade, que grava o dia direto sem criar/
-        // vincular evento): um bloco com 2 dias linkados ao mesmo evento e
+        // só escondia dias sem nenhum vínculo (ex.: dias antigos do auto-copy
+        // da Disponibilidade, de quando ele gravava o dia sem vincular ao
+        // evento): um bloco com 2 dias linkados ao mesmo evento e
         // 28 dias sem eventoId nenhum batia `size === 1` e era pulado,
         // deixando o evento sempre preso aos 2 dias originais.
         const todosComEventoId = bloco.every((d) => !!d.eventoId);
