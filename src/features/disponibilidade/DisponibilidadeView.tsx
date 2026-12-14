@@ -1,13 +1,14 @@
 import React, { useMemo, useState, useRef, useEffect, useCallback } from 'react';
-import { format, getDaysInMonth, addDays, subDays } from 'date-fns';
+import { format, addDays, subDays, eachDayOfInterval } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { Download, X, Clock, AlertTriangle, ChevronDown, ArrowUp, ArrowDown, ArrowUpDown, Info } from 'lucide-react';
 import { Equipment, EquipamentoObra, DisponibilidadeRecord, DisponibilidadeStatus, TipoManutencao, SistemaManutencao, SituacaoEquipamento, EventoManutencao } from '../../types';
 import { Collection } from '../../hooks/useCollection';
 import { useDisponibilidadeLazy } from '../../hooks/useDisponibilidadeLazy';
 import { fetchUltimosRegistros, fetchUltimoRegistroAntes } from '../../services';
+import { lerHistoricoObra, invalidarHistoricoObra, ResumoHistorico } from '../../services/disponibilidadeHistorico';
 import { useEventosManutencaoTodos } from '../../hooks/useEventosManutencaoTodos';
-import { construirInfoExclusao, diaMDeveDescontar } from '../../domain/forecast';
+import { construirInfoExclusao, diaMDeveDescontar, periodoMedicaoAtual, periodoMedicaoDoRotulo, PeriodoMedicao } from '../../domain/forecast';
 import {
   previewVinculoM,
   reconciliarM,
@@ -44,6 +45,43 @@ const STATUS_CONFIG: Record<DisponibilidadeStatus, { label: string; bg: string; 
 const TODAY = new Date();
 const TODAY_STR = format(TODAY, 'yyyy-MM-dd');
 
+/** Período de medição corrente (20 → 19) — base dos defaults de Ano/Mês. */
+const PERIODO_ATUAL = periodoMedicaoAtual(TODAY);
+const ANO_ROTULO_ATUAL = PERIODO_ATUAL.rotulo.getFullYear();
+const MES_ROTULO_ATUAL = PERIODO_ATUAL.rotulo.getMonth() + 1;
+
+const MES_LABELS = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+
+/**
+ * Início do período de medição corrente. Dele em diante a tela lê os dias
+ * normalmente (assinatura); o que é ANTERIOR, pro indicador "desde a obra",
+ * vem resumido do servidor (ver `services/disponibilidadeHistorico.ts`).
+ */
+const INICIO_PERIODO_ATUAL_STR = format(PERIODO_ATUAL.inicio, 'yyyy-MM-dd');
+
+/** "out/26" — mês em que o período de medição termina (o rótulo usado na Previsão). */
+function rotuloPeriodo(p: PeriodoMedicao): string {
+  return `${MES_LABELS[p.rotulo.getMonth()].toLowerCase()}/${String(p.rotulo.getFullYear()).slice(2)}`;
+}
+
+/** Uma coluna fixa de "Disp. %". `chave` a identifica em `indicadores` e na ordenação. */
+interface ColunaPct {
+  chave: string;
+  /** Rótulo curto sob "Disp. %" no cabeçalho. */
+  sub: string;
+  /** Nome na exportação CSV. */
+  nome: string;
+  /** Tooltip do cabeçalho. */
+  dica: string;
+  /** Deslocamento do `sticky`. */
+  left: number;
+  /** Dias que entram na conta; ausente = "desde a obra" (cada equipamento tem o seu início). */
+  dias?: Set<string>;
+}
+
+/** Até esse número de meses de medição selecionados, cada um ganha a própria coluna; acima disso, uma só pro conjunto. */
+const MAX_COLUNAS_MEDICAO = 3;
+
 /** Janela do lote único do auto-copy — cobre folgas normais (fim de semana,
  * dias sem abrir o sistema) numa leitura só. Equipamento em silêncio por
  * mais tempo que isso cai pro fallback individual, por equipamento. */
@@ -56,24 +94,15 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
   const { user } = useAuth();
   const userLabel = user?.displayName || user?.email || 'Sistema';
 
-  const [filterYear, setFilterYear]     = useState(TODAY.getFullYear());
-  const [filterMonths, setFilterMonths] = useState<Set<string>>(new Set([String(TODAY.getMonth() + 1)]));
+  // Ano e Mês de MEDIÇÃO (o mês é o do dia 19: "out" = 20/09 a 19/10, igual à
+  // Previsão). Seleção múltipla; por padrão, o período de medição corrente.
+  const [filterAnos, setFilterAnos] = useState<Set<string>>(new Set([String(ANO_ROTULO_ATUAL)]));
+  const [filterMesesMedicao, setFilterMesesMedicao] = useState<Set<string>>(new Set([String(MES_ROTULO_ATUAL)]));
+  // Esvaziar a seleção volta pro período corrente — a tela nunca fica sem
+  // nenhum período em tela (e o picker não exibe "Todos" sem ser verdade).
+  const comPadrao = (set: (s: Set<string>) => void, padrao: string) => (next: Set<string>) =>
+    set(next.size > 0 ? next : new Set([padrao]));
 
-  // Mês atual como fallback se o usuário limpar a seleção toda — a tela
-  // nunca fica sem nenhum mês em tela.
-  const mesesSelecionados = useMemo(() => {
-    const nums = [...filterMonths].map(Number).sort((a, b) => a - b);
-    return nums.length > 0 ? nums : [TODAY.getMonth() + 1];
-  }, [filterMonths]);
-
-  // Piso e teto da assinatura = do primeiro ao último mês selecionado (não
-  // o mês atual — navegar pra um mês passado tem que mover a janela junto).
-  // Com só 1 mês marcado, é exatamente o comportamento de antes — a janela
-  // só alarga quando o usuário de fato escolhe mais de um mês. Assinatura
-  // sob demanda: abrir esta tela é o gatilho (ver useDisponibilidadeLazy).
-  const monthStart = format(new Date(filterYear, mesesSelecionados[0] - 1, 1), 'yyyy-MM-dd');
-  const monthEnd   = format(new Date(filterYear, mesesSelecionados[mesesSelecionados.length - 1], 0), 'yyyy-MM-dd');
-  const disponibilidade = useDisponibilidadeLazy(monthStart, monthEnd, userLabel);
   const [filterObra, setFilterObra]     = useState('');
   const [filterFamily, setFilterFamily] = useState('');
   const [filterStatus, setFilterStatus] = useState<DisponibilidadeStatus | ''>('');
@@ -81,7 +110,12 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
   const [filterSituacao, setFilterSituacao] = useState<SituacaoEquipamento | ''>('');
   const [filterDays, setFilterDays]     = useState<Set<string>>(new Set());
   const [dayPickerOpen, setDayPickerOpen] = useState(false);
-  const [sortPctDir, setSortPctDir]     = useState<'asc' | 'desc' | null>(null);
+  const [sortPct, setSortPct]           = useState<{ col: string; dir: 'asc' | 'desc' } | null>(null);
+  // Histórico (antes do período de medição corrente) pro "% desde a obra",
+  // resumido no servidor — `histVersao` força refazer após editar um dia antigo.
+  const [histBruto, setHistBruto]       = useState<Map<string, ResumoHistorico>>(new Map());
+  const [histErro, setHistErro]         = useState<string | null>(null);
+  const [histVersao, setHistVersao]     = useState(0);
   const [editing, setEditing]           = useState<{ prefixo: string; date: string } | null>(null);
   const [hoveredRow, setHoveredRow]     = useState<string | null>(null);
   const [timeDraft, setTimeDraft]       = useState<{ horaInicio: string; horaFim: string }>({ horaInicio: '', horaFim: '' });
@@ -132,29 +166,147 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
     return [...s].sort();
   }, [activeRegistros, eqMap]);
 
-  const days = useMemo(() => {
-    const result: string[] = [];
-    mesesSelecionados.forEach((mes) => {
-      const count = getDaysInMonth(new Date(filterYear, mes - 1));
-      for (let i = 0; i < count; i++) {
-        result.push(format(new Date(filterYear, mes - 1, i + 1), 'yyyy-MM-dd'));
-      }
-    });
-    return result;
-  }, [filterYear, mesesSelecionados]);
+  /* ── Períodos de medição em tela ──────────────────────────────── */
 
-  // Seleção de dias específicos limpa ao trocar de mês/ano — os dias
-  // marcados no(s) mês(es) anterior(es) não existem (ou significam outra
-  // coisa) no novo conjunto.
+  // Um período por combinação Ano × Mês marcada (sempre ≥ 1 — ver `comPadrao`),
+  // do mais antigo pro mais novo. "Out/2026" = 20/09/2026 a 19/10/2026.
+  const periodosSelecionados = useMemo(() => {
+    const anos = [...filterAnos].map(Number).sort((a, b) => a - b);
+    const meses = [...filterMesesMedicao].map(Number).sort((a, b) => a - b);
+    return anos.flatMap((ano) => meses.map((mes) => periodoMedicaoDoRotulo(new Date(ano, mes - 1, 1))));
+  }, [filterAnos, filterMesesMedicao]);
+
+  const gruposDeDias = useMemo(
+    () => periodosSelecionados.map((p) => ({
+      rotulo: rotuloPeriodo(p),
+      inicio: p.inicio,
+      fim: p.fim,
+      dias: eachDayOfInterval({ start: p.inicio, end: p.fim }).map((d) => format(d, 'yyyy-MM-dd')),
+    })),
+    [periodosSelecionados],
+  );
+
+  const days = useMemo(() => gruposDeDias.flatMap((g) => g.dias), [gruposDeDias]);
+
+  // Dias específicos marcados num conjunto de períodos não valem no seguinte.
+  const periodosKey = periodosSelecionados.map((p) => format(p.inicio, 'yyyy-MM-dd')).join(',');
   useEffect(() => {
     setFilterDays(new Set());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterYear, mesesSelecionados.join(',')]);
+  }, [periodosKey]);
+
+  /* ── Leitura de disponibilidade ───────────────────────────────── */
+
+  // "Desde a obra": cada equipamento conta a partir da mobilização na obra
+  // atual (sem a data, desde o 1º apontamento que existir). Só os dias com
+  // apontamento entram, então mobilização ou 1º apontamento dá o mesmo número.
+  // Pra não ler meses de documentos, a assinatura cobre só os períodos em tela
+  // + o período de medição corrente; o que vem antes é contado no servidor
+  // (ver `historicoObra`).
+  const inicioObraPorPrefixo = useMemo(() => {
+    const m = new Map<string, string>();
+    activeRegistros.forEach((r) => m.set(r.prefixo, r.dataMobilizacao?.slice(0, 10) ?? ''));
+    return m;
+  }, [activeRegistros]);
+
+  const menorData = (...datas: string[]) => datas.reduce((a, b) => (a < b ? a : b));
+  const maiorData = (...datas: string[]) => datas.reduce((a, b) => (a > b ? a : b));
+  const janelaIni = menorData(days[0], INICIO_PERIODO_ATUAL_STR);
+  const janelaFim = maiorData(days[days.length - 1], TODAY_STR);
+  const disponibilidade = useDisponibilidadeLazy(janelaIni, janelaFim, userLabel);
 
   const visibleDays = useMemo(
     () => (filterDays.size > 0 ? days.filter((d) => filterDays.has(d)) : days),
     [days, filterDays],
   );
+
+  // Equipamentos ativos sem data de mobilização — o "desde a obra" deles conta desde o 1º apontamento que existir.
+  const semMobilizacao = useMemo(
+    () => activeRegistros.filter((r) => !r.dataMobilizacao).map((r) => r.prefixo).sort(),
+    [activeRegistros],
+  );
+
+  // Histórico anterior ao período de medição corrente, por equipamento, contado
+  // no servidor e guardado em memória na sessão (só 2 contagens + os dias M por
+  // equipamento — ver `services/disponibilidadeHistorico.ts`).
+  const [histPronto, setHistPronto] = useState(false);
+  useEffect(() => {
+    if (equipamentoObra.loading) return;
+    let cancelado = false;
+    const pedidos = activeRegistros
+      .map((r) => ({ prefixo: r.prefixo, ini: inicioObraPorPrefixo.get(r.prefixo) ?? '' }))
+      .filter((p) => p.ini < INICIO_PERIODO_ATUAL_STR);
+    lerHistoricoObra(pedidos, INICIO_PERIODO_ATUAL_STR)
+      .then((m) => {
+        if (cancelado) return;
+        setHistBruto(m);
+        setHistErro(null);
+        setHistPronto(true);
+      })
+      .catch((e) => {
+        console.error(
+          '[Disponibilidade] falha ao ler o histórico da obra — provável índice composto (prefixo+status+data) ausente. Ver firestore.indexes.json.',
+          e,
+        );
+        if (!cancelado) setHistErro(e instanceof Error ? e.message : String(e));
+      });
+    return () => { cancelado = true; };
+  }, [activeRegistros, inicioObraPorPrefixo, histVersao, equipamentoObra.loading]);
+
+  // Edição de um dia ANTERIOR ao período corrente: o resumo guardado daquele
+  // equipamento deixa de valer. Dias do período corrente já vêm da assinatura.
+  const registrarEdicao = useCallback((prefixo: string, data: string) => {
+    if (data >= INICIO_PERIODO_ATUAL_STR) return;
+    invalidarHistoricoObra(prefixo);
+    setHistVersao((v) => v + 1);
+  }, []);
+
+  // `reconciliarM` que já avisa a coluna "obra" quando mexe num dia antigo.
+  const reconciliarMRegistrando = useCallback(
+    async (input: Parameters<typeof reconciliarM>[0]) => {
+      const resultado = await reconciliarM(input);
+      registrarEdicao(input.prefixo, input.data);
+      return resultado;
+    },
+    [registrarEdicao],
+  );
+
+  // Colunas fixas de "Disp. %": filtro, um mês de medição por coluna (até
+  // MAX_COLUNAS_MEDICAO; acima disso, uma só pro conjunto) e obra.
+  const colunasPct = useMemo<ColunaPct[]>(() => {
+    const intervalo = (g: { rotulo: string; inicio: Date; fim: Date }) =>
+      `${g.rotulo} (${format(g.inicio, 'dd/MM/yyyy')} a ${format(g.fim, 'dd/MM/yyyy')})`;
+    const cols: Omit<ColunaPct, 'left'>[] = [{
+      chave: 'filtro',
+      sub: 'filtro',
+      nome: 'filtro',
+      dica: 'Disponibilidade dos dias em tela (filtros de Ano, Mês de medição e Dias)',
+      dias: new Set(visibleDays),
+    }];
+    if (gruposDeDias.length <= MAX_COLUNAS_MEDICAO) {
+      gruposDeDias.forEach((g) => cols.push({
+        chave: `medicao:${g.rotulo}`,
+        sub: g.rotulo,
+        nome: `medição ${g.rotulo}`,
+        dica: `Disponibilidade do período de medição ${intervalo(g)}, inteiro (ignora o filtro de Dias)`,
+        dias: new Set(g.dias),
+      }));
+    } else {
+      cols.push({
+        chave: 'medicao',
+        sub: `${gruposDeDias.length} períodos`,
+        nome: `medição ${gruposDeDias.map((g) => g.rotulo).join(' + ')}`,
+        dica: `Disponibilidade dos períodos de medição selecionados, inteiros: ${gruposDeDias.map(intervalo).join(' · ')}`,
+        dias: new Set(days),
+      });
+    }
+    cols.push({
+      chave: 'obra',
+      sub: 'obra',
+      nome: 'obra',
+      dica: 'Disponibilidade desde a mobilização na obra atual, só nos dias com apontamento',
+    });
+    return cols.map((c, i) => ({ ...c, left: 288 + 84 * i }));
+  }, [visibleDays, gruposDeDias, days]);
 
   const recordMap = useMemo(() => {
     const m = new Map<string, DisponibilidadeStatus>();
@@ -192,6 +344,22 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
     [disponibilidade.items, eventosManutencao],
   );
 
+  // Histórico antigo (antes do período corrente) já em "ok / total" por
+  // equipamento: dias EO/AO/UG contados no servidor + dias M que a regra não
+  // desconta (Avaria, Preventiva em carência), classificados aqui.
+  const historicoObra = useMemo(() => {
+    const info = construirInfoExclusao([...histBruto.values()].flatMap((h) => h.diasM), eventosManutencao);
+    const out = new Map<string, { ok: number; total: number }>();
+    histBruto.forEach((h, prefixo) => {
+      const okM = h.diasM.filter((d) => {
+        const chave = `${d.prefixo}||${d.data}`;
+        return !diaMDeveDescontar(info.tipoEfetivoPorDia.get(chave) ?? null, info.diaBlocoPorDia.get(chave) ?? 1);
+      }).length;
+      out.set(prefixo, { ok: h.okFixo + okM, total: h.total });
+    });
+    return out;
+  }, [histBruto, eventosManutencao]);
+
   // Só entram no denominador dias que já têm status lançado — dias futuros
   // (ou ainda não preenchidos) não contam contra o equipamento, senão o %
   // despenca artificialmente pra qualquer mês em andamento.
@@ -200,33 +368,85 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
   // contam a favor também quando a manutenção é Avaria (nunca desconta) ou
   // Preventiva dentro da carência de 3 dias — mesma regra de
   // `diaMDeveDescontar` usada no cálculo de receita.
-  function calcPctDisponibilidade(prefixo: string): number {
-    const diasComRegistro = visibleDays.filter((d) => recordMap.has(`${prefixo}||${d}`));
-    if (diasComRegistro.length === 0) return 0;
-    const diasOk = diasComRegistro.filter((d) => {
-      const s = recordMap.get(`${prefixo}||${d}`);
-      if (s === 'EO' || s === 'AO' || s === 'UG') return true;
-      if (s === 'M') {
-        const chave = `${prefixo}||${d}`;
+  //
+  // A mesma regra vale pra todas as colunas de %; só muda o conjunto de dias
+  // (ver `colunasPct`): os dias em tela, cada mês de medição (20 → 19, como na
+  // Previsão) e, na coluna "obra", desde a mobilização do equipamento na obra
+  // atual: dias do período corrente em diante vêm da assinatura, os anteriores
+  // do resumo do servidor (`historicoObra`).
+  // Sem nenhum dia com registro no conjunto, o valor é `null` (exibe "—").
+  const indicadores = useMemo(() => {
+    type Contagem = { ok: number; total: number };
+    const acc = new Map<string, Contagem[]>();
+    activeRegistros.forEach((r) => acc.set(r.prefixo, colunasPct.map(() => ({ ok: 0, total: 0 }))));
+
+    disponibilidade.items.forEach((r) => {
+      const c = acc.get(r.prefixo);
+      if (!c) return;
+      const inicioObra = inicioObraPorPrefixo.get(r.prefixo) ?? '';
+      // Pra "obra", só do período corrente em diante: o que veio antes (a assinatura
+      // pode cobrir um mês mais antigo selecionado) já está no resumo do servidor.
+      const pertence = colunasPct.map((col) =>
+        col.dias ? col.dias.has(r.data) : r.data >= INICIO_PERIODO_ATUAL_STR && r.data >= inicioObra,
+      );
+      if (!pertence.includes(true)) return;
+
+      let ok = false;
+      if (r.status === 'EO' || r.status === 'AO' || r.status === 'UG') {
+        ok = true;
+      } else if (r.status === 'M') {
+        const chave = `${r.prefixo}||${r.data}`;
         const tipo = infoExclusao.tipoEfetivoPorDia.get(chave) ?? null;
         const diaBloco = infoExclusao.diaBlocoPorDia.get(chave) ?? 1;
-        return !diaMDeveDescontar(tipo, diaBloco);
+        ok = !diaMDeveDescontar(tipo, diaBloco);
       }
-      return false;
-    }).length;
-    return Math.round((diasOk / diasComRegistro.length) * 100);
-  }
-
-  // Ordenação pela coluna fixa "Disp. %" — independente da ordem alfabética
-  // padrão de `filteredRows`, só entra em ação quando o usuário clica no cabeçalho.
-  const displayRows = useMemo(() => {
-    if (!sortPctDir) return filteredRows;
-    return [...filteredRows].sort((a, b) => {
-      const diff = calcPctDisponibilidade(a.prefixo) - calcPctDisponibilidade(b.prefixo);
-      return sortPctDir === 'asc' ? diff : -diff;
+      pertence.forEach((p, i) => {
+        if (!p) return;
+        c[i].total++;
+        if (ok) c[i].ok++;
+      });
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filteredRows, visibleDays, recordMap, sortPctDir]);
+
+    // Soma o histórico anterior ao período corrente (resumido no servidor) na coluna "obra".
+    const iObra = colunasPct.findIndex((c) => c.chave === 'obra');
+    if (iObra >= 0) {
+      historicoObra.forEach((h, prefixo) => {
+        const c = acc.get(prefixo);
+        if (!c) return;
+        c[iObra].ok += h.ok;
+        c[iObra].total += h.total;
+      });
+    }
+
+    const out = new Map<string, Record<string, number | null>>();
+    acc.forEach((c, prefixo) => {
+      const linha: Record<string, number | null> = {};
+      colunasPct.forEach((col, i) => {
+        linha[col.chave] = c[i].total > 0 ? Math.round((c[i].ok / c[i].total) * 100) : null;
+      });
+      // Sem o histórico (ainda carregando ou com erro), "obra" mostraria só o período corrente — melhor "—".
+      if (iObra >= 0 && (!histPronto || histErro)) linha.obra = null;
+      out.set(prefixo, linha);
+    });
+    return out;
+  }, [colunasPct, activeRegistros, disponibilidade.items, infoExclusao, inicioObraPorPrefixo, historicoObra, histPronto, histErro]);
+
+  // Ordenação por uma das colunas fixas de % — independente da ordem
+  // alfabética padrão de `filteredRows`, só entra em ação quando o usuário
+  // clica no cabeçalho. Sem valor ("—") fica sempre no fim do "menor primeiro".
+  const displayRows = useMemo(() => {
+    // A coluna ordenada pode ter sumido (outro mês de medição selecionado).
+    if (!sortPct || !colunasPct.some((c) => c.chave === sortPct.col)) return filteredRows;
+    const valor = (prefixo: string) => indicadores.get(prefixo)?.[sortPct.col] ?? -1;
+    return [...filteredRows].sort((a, b) => {
+      const diff = valor(a.prefixo) - valor(b.prefixo);
+      return sortPct.dir === 'asc' ? diff : -diff;
+    });
+  }, [filteredRows, indicadores, sortPct, colunasPct]);
+
+  // Clique no cabeçalho: mesma coluna alterna asc → desc → padrão; outra coluna começa em asc.
+  const alternarOrdenacao = (col: string) =>
+    setSortPct((s) => (s?.col !== col ? { col, dir: 'asc' } : s.dir === 'asc' ? { col, dir: 'desc' } : null));
 
   /* ── Auto-cópia: preenche do último registro até hoje (uma vez por mount) ─
    * Cobre o buraco de dias sem abrir o sistema — sem isso, uma semana de
@@ -352,7 +572,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
         setMFlow({ fase: 'fronteira', eventos: preview.eventos });
       } else {
         // merge_silencioso: sem diálogo — dias contíguos que sempre foram um evento só
-        await reconciliarM({ prefixo, data: date });
+        await reconciliarMRegistrando({ prefixo, data: date });
         recordChange(userLabel);
         setEditing(null);
         setMFlow(null);
@@ -381,6 +601,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
       setMFlow(null);
       try {
         await definirStatusNaoM(prefixo, date, status);
+        registrarEdicao(prefixo, date);
         recordChange(userLabel);
       } catch (e) {
         console.error('[Disponibilidade] falha ao gravar status:', e);
@@ -392,7 +613,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
 
   const confirmarNovoEvento = useCallback(async (prefixo: string, date: string) => {
     try {
-      await reconciliarM({
+      await reconciliarMRegistrando({
         prefixo,
         data: date,
         horaInicio: timeDraft.horaInicio || undefined,
@@ -409,7 +630,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
 
   const confirmarContinuacao = useCallback(async (prefixo: string, date: string) => {
     try {
-      await reconciliarM({ prefixo, data: date, horaInicio: timeDraft.horaInicio || undefined });
+      await reconciliarMRegistrando({ prefixo, data: date, horaInicio: timeDraft.horaInicio || undefined });
       recordChange(userLabel);
       setEditing(null);
       setMFlow(null);
@@ -428,7 +649,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
 
   const confirmarNovaOcorrencia = useCallback(async (prefixo: string, date: string) => {
     try {
-      await reconciliarM({
+      await reconciliarMRegistrando({
         prefixo,
         data: date,
         horaInicio: timeDraft.horaInicio || undefined,
@@ -446,7 +667,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
 
   const confirmarMerge = useCallback(async (prefixo: string, date: string, manterSobrevivente: boolean) => {
     try {
-      await reconciliarM({ prefixo, data: date, manterClassificacaoDoSobrevivente: manterSobrevivente });
+      await reconciliarMRegistrando({ prefixo, data: date, manterClassificacaoDoSobrevivente: manterSobrevivente });
       recordChange(userLabel);
       setEditing(null);
       setMFlow(null);
@@ -458,7 +679,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
 
   const confirmarFronteira = useCallback(async (prefixo: string, date: string, eventoId: string) => {
     try {
-      await reconciliarM({ prefixo, data: date, pertenceAoEventoId: eventoId });
+      await reconciliarMRegistrando({ prefixo, data: date, pertenceAoEventoId: eventoId });
       recordChange(userLabel);
       setEditing(null);
       setMFlow(null);
@@ -488,16 +709,25 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
   /* ── Export CSV ───────────────────────────────────────────────── */
 
   const exportCSV = () => {
-    const mesLabel = mesesSelecionados.length === 1
-      ? format(new Date(filterYear, mesesSelecionados[0] - 1, 1), 'MMMM_yyyy', { locale: ptBR })
-      : `${mesesSelecionados.length}meses_${filterYear}`;
-    const headers  = ['Prefixo', 'Equipamento', 'Obra', ...visibleDays.map((d) => format(new Date(d + 'T12:00:00'), 'dd/MM'))];
-    const dataRows = filteredRows.map((r) => [
-      r.prefixo,
-      eqMap.get(r.prefixo)?.descricao ?? '',
-      r.obra,
-      ...visibleDays.map((d) => recordMap.get(`${r.prefixo}||${d}`) ?? ''),
-    ]);
+    const mesLabel = gruposDeDias.length === 1
+      ? `medicao_${gruposDeDias[0].rotulo.replace('/', '_')}`
+      : `${gruposDeDias.length}periodos_medicao`;
+    const pctTexto = (v: number | null | undefined) => (v == null ? '' : `${v}%`);
+    const headers  = [
+      'Prefixo', 'Equipamento', 'Obra',
+      ...colunasPct.map((c) => `Disp. % (${c.nome})`),
+      ...visibleDays.map((d) => format(new Date(d + 'T12:00:00'), 'dd/MM/yyyy')),
+    ];
+    const dataRows = filteredRows.map((r) => {
+      const ind = indicadores.get(r.prefixo);
+      return [
+        r.prefixo,
+        eqMap.get(r.prefixo)?.descricao ?? '',
+        r.obra,
+        ...colunasPct.map((c) => pctTexto(ind?.[c.chave])),
+        ...visibleDays.map((d) => recordMap.get(`${r.prefixo}||${d}`) ?? ''),
+      ];
+    });
     const csv  = [headers, ...dataRows].map((row) => row.join(';')).join('\n');
     const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
     const url  = URL.createObjectURL(blob);
@@ -510,11 +740,9 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
 
   /* ── Opções de filtro de ano/mês ──────────────────────────────── */
 
-  const yearOptions  = [TODAY.getFullYear() - 1, TODAY.getFullYear(), TODAY.getFullYear() + 1];
-  const monthOptions = Array.from({ length: 12 }, (_, i) => {
-    const nome = format(new Date(2024, i, 1), 'MMMM', { locale: ptBR });
-    return { value: i + 1, label: nome.charAt(0).toUpperCase() + nome.slice(1) };
-  });
+  const anoOptions = [ANO_ROTULO_ATUAL - 1, ANO_ROTULO_ATUAL, ANO_ROTULO_ATUAL + 1]
+    .map((a) => ({ value: String(a), label: String(a) }));
+  const mesMedicaoOptions = MES_LABELS.map((label, i) => ({ value: String(i + 1), label }));
 
   const isLoading = disponibilidade.loading || equipments.loading || equipamentoObra.loading;
 
@@ -539,9 +767,16 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
                 <div className="absolute z-50 top-full right-0 mt-1.5 bg-white border border-gray-200 rounded-xl shadow-xl p-4 w-[360px] text-[12px] text-gray-600 space-y-2.5">
                   <p className="font-semibold text-gray-800 text-[12.5px]">Indicador "% Disponibilidade"</p>
                   <p>
-                    Percentual de dias, no período em tela, em que o equipamento ficou em uso, são considerados
+                    Percentual de dias em que o equipamento ficou em uso, são considerados
                     os seguintes status: <b>EO</b> (Em Operação), <b>AO</b> (Apoio Oficina) ou <b>UG</b> (Uso Gerencial).
+                    Há três colunas, com a mesma regra e períodos diferentes:
                   </p>
+                  <ul className="list-disc pl-4 space-y-1">
+                    <li><b>filtro</b> — os dias em tela (Ano, Mês de medição e Dias).</li>
+                    <li><b>medição</b> — cada mês de medição selecionado ganha a sua coluna (até {MAX_COLUNAS_MEDICAO}), do dia 20 ao 19 como na Previsão, ignorando o filtro de Dias.</li>
+                    <li><b>obra</b> — desde a mobilização do equipamento na obra atual. O histórico antigo é contado no servidor e guardado até recarregar a página; dias editados depois disso recalculam o equipamento.</li>
+                  </ul>
+                  <p className="font-semibold text-gray-700">Regras (valem para as três):</p>
                   <ul className="list-disc pl-4 space-y-1">
                     <li>Só entram na conta dias que já têm status lançado, dias futuros ou ainda sem registro não contam contra o equipamento.</li>
                     <li>Dia de manutenção (M) classificado como Avaria nunca desconta do %.</li>
@@ -594,21 +829,21 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
       {/* Filtros */}
       <div className="bg-white border border-gray-200 rounded-xl px-5 py-4 flex flex-wrap gap-4 items-end shadow-sm">
         {/* Ano */}
-        <div className="flex flex-col gap-1.5">
-          <label className="text-[11px] font-semibold uppercase tracking-[0.05em] text-gray-500">Ano</label>
-          <FilterSelect
-            value={filterYear}
-            onChange={(v) => setFilterYear(Number(v))}
-            options={yearOptions.map((y) => ({ value: y, label: String(y) }))}
-          />
-        </div>
-
-        {/* Mês */}
         <MultiSelectPicker
-          label="Mês"
-          options={monthOptions.map((m) => ({ value: String(m.value), label: m.label }))}
-          selected={filterMonths}
-          onChange={setFilterMonths}
+          label="Ano"
+          options={anoOptions}
+          selected={filterAnos}
+          onChange={comPadrao(setFilterAnos, String(ANO_ROTULO_ATUAL))}
+          layout="grid"
+          gridColumns={3}
+        />
+
+        {/* Mês de medição — o mês do dia 19: "Out" = 20/09 a 19/10 */}
+        <MultiSelectPicker
+          label="Mês de medição"
+          options={mesMedicaoOptions}
+          selected={filterMesesMedicao}
+          onChange={comPadrao(setFilterMesesMedicao, String(MES_ROTULO_ATUAL))}
           layout="grid"
           gridColumns={3}
         />
@@ -629,7 +864,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
           </button>
 
           {dayPickerOpen && (
-            <div className="absolute z-50 top-full left-0 mt-1 bg-white border border-gray-200 rounded-xl shadow-xl p-2 w-[240px]">
+            <div className="absolute z-50 top-full left-0 mt-1 bg-white border border-gray-200 rounded-xl shadow-xl p-2 w-[260px]">
               <div className="flex items-center justify-between px-1 pb-1.5 mb-1.5 border-b border-gray-100">
                 <button
                   onClick={() => setFilterDays(new Set(days))}
@@ -644,29 +879,39 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
                   Limpar
                 </button>
               </div>
-              <div className="grid grid-cols-7 gap-1 max-h-[220px] overflow-y-auto">
-                {days.map((d) => {
-                  const dayNum = format(new Date(d + 'T12:00:00'), 'dd');
-                  const isSelected = filterDays.has(d);
-                  return (
-                    <button
-                      key={d}
-                      onClick={() => {
-                        setFilterDays((prev) => {
-                          const next = new Set(prev);
-                          next.has(d) ? next.delete(d) : next.add(d);
-                          return next;
-                        });
-                      }}
-                      className={cn(
-                        'h-7 flex items-center justify-center text-[11px] font-medium rounded-md transition-colors',
-                        isSelected ? 'bg-brand text-white' : 'text-gray-600 hover:bg-gray-100',
-                      )}
-                    >
-                      {dayNum}
-                    </button>
-                  );
-                })}
+              {/* Um bloco por período de medição — os dias vão do 20 ao 19, então o número sozinho seria ambíguo */}
+              <div className="max-h-[260px] overflow-y-auto space-y-2">
+                {gruposDeDias.map((g) => (
+                  <div key={g.rotulo}>
+                    <p className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                      {g.rotulo} · {format(g.inicio, 'dd/MM')} a {format(g.fim, 'dd/MM')}
+                    </p>
+                    <div className="grid grid-cols-7 gap-1">
+                      {g.dias.map((d) => {
+                        const dayNum = format(new Date(d + 'T12:00:00'), 'dd');
+                        const isSelected = filterDays.has(d);
+                        return (
+                          <button
+                            key={d}
+                            onClick={() => {
+                              setFilterDays((prev) => {
+                                const next = new Set(prev);
+                                next.has(d) ? next.delete(d) : next.add(d);
+                                return next;
+                              });
+                            }}
+                            className={cn(
+                              'h-7 flex items-center justify-center text-[11px] font-medium rounded-md transition-colors',
+                              isSelected ? 'bg-brand text-white' : 'text-gray-600 hover:bg-gray-100',
+                            )}
+                          >
+                            {dayNum}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -741,6 +986,28 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
             <X size={13} /> Limpar
           </button>
         )}
+
+        <p className="basis-full text-[11px] text-gray-400">
+          Em tela: {gruposDeDias.map((g) => `${g.rotulo} (${format(g.inicio, 'dd/MM')} a ${format(g.fim, 'dd/MM')})`).join(' · ')}
+          {' '}— o mês de medição é o do dia 19, como na Previsão de Receitas.
+          {gruposDeDias.length > MAX_COLUNAS_MEDICAO && ` Com mais de ${MAX_COLUNAS_MEDICAO} meses, a medição aparece numa coluna só.`}
+        </p>
+
+        {histErro && (
+          <p className="basis-full flex items-start gap-1.5 text-[11px] text-amber-700">
+            <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+            <span>
+              Não foi possível ler o histórico pra coluna "obra". Se o índice (prefixo + status + data) ainda está
+              "Criando" no Firebase Console, espere ficar "Ativado" e recarregue. Erro: <span className="break-all">{histErro}</span>
+            </span>
+          </p>
+        )}
+        {semMobilizacao.length > 0 && (
+          <p className="basis-full text-[11px] text-amber-700" title={semMobilizacao.join(', ')}>
+            {semMobilizacao.length} equipamento(s) sem data de mobilização — na coluna "obra" contam desde o 1º apontamento
+            que existir ({semMobilizacao.slice(0, 8).join(', ')}{semMobilizacao.length > 8 ? '…' : ''}).
+          </p>
+        )}
       </div>
 
       {/* Tabela */}
@@ -753,7 +1020,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
           <div className="overflow-auto max-h-[75vh]">
             <table
               className="text-left border-separate border-spacing-0"
-              style={{ minWidth: `${88 + 200 + 84 + visibleDays.length * 46}px` }}
+              style={{ minWidth: `${88 + 200 + 84 * colunasPct.length + visibleDays.length * 46}px` }}
             >
               <thead>
                 <tr className="bg-gray-50 border-b border-gray-200">
@@ -765,36 +1032,46 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
                   <th className="sticky top-0 left-[88px] z-40 bg-gray-50 px-3 py-3 text-[10px] font-semibold text-gray-500 uppercase tracking-wide border-r border-gray-200 w-[200px] min-w-[200px]">
                     Equipamento
                   </th>
-                  {/* Coluna % DISPONIBILIDADE — clicável, alterna asc/desc/padrão */}
-                  <th
-                    onClick={() => setSortPctDir((d) => (d === null ? 'asc' : d === 'asc' ? 'desc' : null))}
-                    title="Ordenar por % de disponibilidade"
-                    className="sticky top-0 left-[288px] z-40 bg-gray-50 px-3 py-3 text-[10px] font-semibold text-gray-500 uppercase tracking-wide border-r border-gray-200 w-[84px] min-w-[84px] text-center cursor-pointer select-none hover:bg-gray-100 transition-colors"
-                  >
-                    <span className="inline-flex items-center justify-center gap-1">
-                      Disp. %
-                      {sortPctDir === 'asc' ? (
-                        <ArrowUp size={11} className="text-brand" />
-                      ) : sortPctDir === 'desc' ? (
-                        <ArrowDown size={11} className="text-brand" />
-                      ) : (
-                        <ArrowUpDown size={11} className="text-gray-300" />
-                      )}
-                    </span>
-                  </th>
-                  {/* Colunas de dia */}
+                  {/* Colunas de % — clicáveis, alternam asc/desc/padrão */}
+                  {colunasPct.map(({ chave: col, left, sub, dica }) => {
+                    return (
+                      <th
+                        key={col}
+                        onClick={() => alternarOrdenacao(col)}
+                        title={`${dica} — clique para ordenar`}
+                        style={{ left }}
+                        className="sticky top-0 z-40 bg-gray-50 px-2 py-2 text-[10px] font-semibold text-gray-500 uppercase tracking-wide border-r border-gray-200 w-[84px] min-w-[84px] text-center cursor-pointer select-none hover:bg-gray-100 transition-colors"
+                      >
+                        <span className="inline-flex items-center justify-center gap-1">
+                          Disp. %
+                          {sortPct?.col === col && sortPct.dir === 'asc' ? (
+                            <ArrowUp size={11} className="text-brand" />
+                          ) : sortPct?.col === col && sortPct.dir === 'desc' ? (
+                            <ArrowDown size={11} className="text-brand" />
+                          ) : (
+                            <ArrowUpDown size={11} className="text-gray-300" />
+                          )}
+                        </span>
+                        <span className="block text-[9px] font-normal normal-case tracking-normal text-gray-400 leading-tight">{sub}</span>
+                      </th>
+                    );
+                  })}
+                  {/* Colunas de dia — com o mês, já que um período vai do dia 20 ao 19 */}
                   {visibleDays.map((d) => {
                     const isToday = d === TODAY_STR;
-                    const dayNum  = format(new Date(d + 'T12:00:00'), 'dd');
+                    const data    = new Date(d + 'T12:00:00');
                     return (
                       <th
                         key={d}
                         className={cn(
-                          'sticky top-0 z-30 px-0 py-3 text-[10px] font-semibold text-gray-500 uppercase text-center w-[46px] min-w-[46px] border-l border-gray-100',
+                          'sticky top-0 z-30 px-0 py-2 text-[10px] font-semibold text-gray-500 uppercase text-center w-[46px] min-w-[46px] border-l border-gray-100',
                           isToday ? 'bg-brand-light text-brand' : 'bg-gray-50',
                         )}
                       >
-                        {dayNum}
+                        <span className="block leading-none">{format(data, 'dd')}</span>
+                        <span className="block mt-0.5 text-[8px] font-normal normal-case text-gray-400 leading-none">
+                          {format(data, 'MMM', { locale: ptBR }).replace('.', '')}
+                        </span>
                       </th>
                     );
                   })}
@@ -806,8 +1083,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
                   const eq         = eqMap.get(r.prefixo);
                   const isRowActive = hoveredRow === r.prefixo || editing?.prefixo === r.prefixo;
 
-                  const pctDisponibilidade = calcPctDisponibilidade(r.prefixo);
-                  const pctBaixo = pctDisponibilidade < 80;
+                  const ind = indicadores.get(r.prefixo);
 
                   return (
                     <tr
@@ -837,20 +1113,27 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
                           {eq?.descricao ?? r.prefixo}
                         </span>
                       </td>
-                      {/* % Disponibilidade (EO + AO + UG sobre o total de dias em tela) */}
-                      <td
-                        className={cn(
-                          'sticky left-[288px] z-10 px-3 py-1 border-r border-gray-100 w-[84px] text-center transition-colors',
-                          isRowActive ? 'bg-brand/10' : 'bg-white',
-                        )}
-                      >
-                        <span className={cn(
-                          'text-[12px] font-bold',
-                          pctBaixo ? 'text-red-600' : 'text-gray-700',
-                        )}>
-                          {pctDisponibilidade}%
-                        </span>
-                      </td>
+                      {/* % Disponibilidade (filtro, medição corrente e obra) */}
+                      {colunasPct.map(({ chave, left }) => {
+                        const pct = ind?.[chave] ?? null;
+                        return (
+                          <td
+                            key={chave}
+                            style={{ left }}
+                            className={cn(
+                              'sticky z-10 px-3 py-1 border-r border-gray-100 w-[84px] text-center transition-colors',
+                              isRowActive ? 'bg-brand/10' : 'bg-white',
+                            )}
+                          >
+                            <span className={cn(
+                              'text-[12px] font-bold',
+                              pct === null ? 'text-gray-300' : pct < 80 ? 'text-red-600' : 'text-gray-700',
+                            )}>
+                              {pct === null ? '—' : `${pct}%`}
+                            </span>
+                          </td>
+                        );
+                      })}
                       {/* Células de dia */}
                       {visibleDays.map((d) => {
                         const id        = `${r.prefixo}||${d}`;

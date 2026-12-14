@@ -48,7 +48,7 @@ export interface PeriodoMedicao {
 }
 
 /** Período de medição cujo rótulo é `mesRotulo` (dia 1 do mês, qualquer). */
-function periodoMedicaoDoRotulo(mesRotulo: Date): PeriodoMedicao {
+export function periodoMedicaoDoRotulo(mesRotulo: Date): PeriodoMedicao {
   const fim = new Date(mesRotulo.getFullYear(), mesRotulo.getMonth(), 19);
   const inicio = new Date(mesRotulo.getFullYear(), mesRotulo.getMonth() - 1, 20);
   return { rotulo: mesRotulo, inicio, fim };
