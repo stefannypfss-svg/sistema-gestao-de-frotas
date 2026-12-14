@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { addDays, format, subYears } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { AlertTriangle, Wrench, PlayCircle, X, Pencil, Trash2 } from 'lucide-react';
+import { AlertTriangle, Wrench, PlayCircle, X, Pencil, Trash2, Download } from 'lucide-react';
 import { Equipment, EquipamentoObra, EventoManutencao, TipoManutencao, SistemaManutencao } from '../../types';
 import { Collection } from '../../hooks/useCollection';
 import { useEventosManutencaoLazy } from '../../hooks/useEventosManutencaoLazy';
@@ -45,6 +45,19 @@ function mesDoEvento(iso: string): string {
 function rotuloEvento(e: EventoManutencao): string {
   const partes = [e.tipo, e.sistema].filter(Boolean);
   return partes.length > 0 ? partes.join(' · ') : 'Não classificado';
+}
+
+/** Campo de CSV (separador `;`): aspas quando há `;`, aspas ou quebra de linha, e dobra as aspas internas. */
+function campoCsv(valor: string | number): string {
+  const s = String(valor);
+  return /[;"\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+/** `yyyy-MM-dd` → `dd/MM/yyyy`; vazio se não houver data. */
+function dataBr(iso: string): string {
+  if (!iso) return '';
+  const [y, m, d] = iso.slice(0, 10).split('-');
+  return `${d}/${m}/${y}`;
 }
 
 export function ManutencaoView({ equipments, equipamentoObra }: Props) {
@@ -214,6 +227,47 @@ export function ManutencaoView({ equipments, equipamentoObra }: Props) {
     }
   };
 
+  // Todos os eventos carregados (histórico de 2 anos + margem à frente), sem
+  // aplicar os filtros em tela — a exportação é do dado bruto.
+  const exportarCSV = () => {
+    const headers = [
+      'Prefixo', 'Equipamento', 'Família', 'Obra atual', 'Início', 'Fim', 'Dias parados',
+      'Horas paradas', 'Horas parciais', 'Em manutenção agora', 'Tipo', 'Sistema', 'Nota',
+      'Separação manual', 'Truncado', 'Criado em', 'Atualizado em', 'ID',
+    ];
+    const sim = (b: boolean) => (b ? 'Sim' : 'Não');
+    const linhas = [...eventos.items]
+      .sort((a, b) => b.dataInicio.localeCompare(a.dataInicio) || a.prefixo.localeCompare(b.prefixo))
+      .map((e) => [
+        e.prefixo,
+        eqMap.get(e.prefixo)?.descricao ?? '',
+        eqMap.get(e.prefixo)?.familia ?? '',
+        obraPorPrefixo.get(e.prefixo) ?? '',
+        dataBr(e.dataInicio),
+        dataBr(e.dataFim),
+        e.diasParados,
+        String(Math.round(e.horasParadas * 10) / 10).replace('.', ','),
+        sim(e.horasParciais),
+        sim(!!abertosMap.get(e.id)),
+        e.tipo ?? '',
+        e.sistema ?? '',
+        e.nota ?? '',
+        sim(e.separacaoManual),
+        sim(e.truncado),
+        e.createdAt,
+        e.updatedAt,
+        e.id,
+      ]);
+    const csv = [headers, ...linhas].map((l) => l.map(campoCsv).join(';')).join('\r\n');
+    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `manutencao_${TODAY_STR}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   function openEdit(e: EventoManutencao) {
     setEditingEvento(e);
     setEditTipo(e.tipo ?? '');
@@ -274,9 +328,14 @@ export function ManutencaoView({ equipments, equipamentoObra }: Props) {
         title="Manutenção"
         description="Histórico derivado da Disponibilidade"
         action={
-          <Button onClick={rodarBackfill} disabled={backfillRodando}>
-            {backfillRodando ? 'Rodando…' : 'Rodar backfill'}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" onClick={exportarCSV} disabled={eventos.items.length === 0}>
+              <Download size={16} /> Exportar CSV
+            </Button>
+            <Button onClick={rodarBackfill} disabled={backfillRodando}>
+              {backfillRodando ? 'Rodando…' : 'Rodar backfill'}
+            </Button>
+          </div>
         }
       />
 

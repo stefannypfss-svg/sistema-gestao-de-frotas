@@ -6,6 +6,7 @@ import { disconnectDisponibilidade } from './hooks/useDisponibilidadeLazy';
 import { disconnectEventosManutencao } from './hooks/useEventosManutencaoLazy';
 import { desconectarDisponibilidadeHoje } from './hooks/useDisponibilidadeHoje';
 import { garantirMigracaoSinistroAvaria } from './services/manutencaoBackfill';
+import { limparHistoricoObra } from './services/disponibilidadeHistorico';
 import { TabId } from './config/navigation';
 import { Topbar } from './components/layout/Topbar';
 import { WorksView } from './features/works/WorksView';
@@ -34,6 +35,7 @@ function AppShell() {
     disconnectDisponibilidade();
     disconnectEventosManutencao();
     desconectarDisponibilidadeHoje();
+    limparHistoricoObra();
   }, []);
 
   // Migração pontual (tipo legado 'Sinistro' → 'Avaria'): roda sozinha uma
