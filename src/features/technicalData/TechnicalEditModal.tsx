@@ -5,7 +5,7 @@ import { cn } from '../../lib/utils';
 
 interface Props {
   equipment?: Equipment;
-  onSave: (e: Equipment) => void;
+  onSave: (e: Equipment) => void | Promise<void>;
   onClose: () => void;
 }
 
@@ -92,10 +92,17 @@ export function TechnicalEditModal({ equipment, onSave, onClose }: Props) {
     setForm((prev) => ({ ...prev, ...patch }));
   }
 
-  function handleSave() {
+  async function handleSave() {
     if (!form.prefixo.trim()) { alert('Informe o prefixo do equipamento.'); return; }
-    onSave(form);
-    onClose();
+    // Firestore rejeita campos `undefined` — tira-os antes de gravar.
+    const limpo = Object.fromEntries(Object.entries(form).filter(([, v]) => v !== undefined)) as unknown as Equipment;
+    try {
+      await onSave(limpo);
+      onClose();
+    } catch (e) {
+      console.error('[Inventário] falha ao salvar equipamento:', e);
+      alert(`Não foi possível salvar: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   return (
