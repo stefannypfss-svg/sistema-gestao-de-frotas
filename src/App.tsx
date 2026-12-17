@@ -7,6 +7,7 @@ import { disconnectEventosManutencao } from './hooks/useEventosManutencaoLazy';
 import { desconectarDisponibilidadeHoje } from './hooks/useDisponibilidadeHoje';
 import { garantirMigracaoSinistroAvaria } from './services/manutencaoBackfill';
 import { desconectarResumos } from './services/disponibilidadeResumo';
+import { estaVendido } from './lib/equipamentosVendidos';
 import { TabId } from './config/navigation';
 import { Topbar } from './components/layout/Topbar';
 import { WorksView } from './features/works/WorksView';
@@ -27,6 +28,30 @@ function AppShell() {
   const [activeTab, setActiveTab] = React.useState<TabId>('dashboard');
   const { equipments, works, allocations, equipamentoObra, tabelaLocacao, avarias, maoDeObra, isLoading } = useStore();
   const { logout } = useAuth();
+
+  // Equipamentos com Status Geral "Vendido" saem das telas operacionais
+  // (todas as telas, menos o Inventário e a Previsão, que precisa do histórico de receita). Os dados
+  // continuam no banco: o Inventário mostra todos e abre o histórico deles.
+  const vendidos = React.useMemo(
+    () => new Set(equipments.items.filter(estaVendido).map((e) => e.prefixo)),
+    [equipments.items],
+  );
+  const equipmentsOperacionais = React.useMemo(
+    () => ({ ...equipments, items: equipments.items.filter((e) => !vendidos.has(e.prefixo)) }),
+    [equipments, vendidos],
+  );
+  const avariasOperacionais = React.useMemo(
+    () => ({ ...avarias, items: avarias.items.filter((a) => !vendidos.has(a.prefixo)) }),
+    [avarias, vendidos],
+  );
+  const allocationsOperacionais = React.useMemo(
+    () => ({ ...allocations, items: allocations.items.filter((a) => !vendidos.has(a.prefixo)) }),
+    [allocations, vendidos],
+  );
+  const equipamentoObraOperacional = React.useMemo(
+    () => ({ ...equipamentoObra, items: equipamentoObra.items.filter((r) => !vendidos.has(r.prefixo)) }),
+    [equipamentoObra, vendidos],
+  );
 
   // `disponibilidade` é assinada sob demanda (ver useDisponibilidadeLazy) e
   // vive fora do ciclo de vida de qualquer tela — encerra só quando o
@@ -76,8 +101,8 @@ function AppShell() {
           >
             {activeTab === 'dashboard' && (
               <DashboardView
-                registros={equipamentoObra}
-                equipments={equipments}
+                registros={equipamentoObraOperacional}
+                equipments={equipmentsOperacionais}
               />
             )}
             {activeTab === 'dados-tecnicos' && (
@@ -85,39 +110,39 @@ function AppShell() {
             )}
             {activeTab === 'equip-por-obra' && (
               <EquipamentoObraView
-                registros={equipamentoObra}
-                equipments={equipments}
+                registros={equipamentoObraOperacional}
+                equipments={equipmentsOperacionais}
                 works={works.items}
               />
             )}
             {activeTab === 'disponibilidade' && (
               <DisponibilidadeView
-                equipments={equipments}
-                equipamentoObra={equipamentoObra}
+                equipments={equipmentsOperacionais}
+                equipamentoObra={equipamentoObraOperacional}
               />
             )}
             {activeTab === 'analise-disponibilidade' && (
               <AnaliseDisponibilidadeView
-                equipments={equipments}
-                equipamentoObra={equipamentoObra}
+                equipments={equipmentsOperacionais}
+                equipamentoObra={equipamentoObraOperacional}
               />
             )}
             {activeTab === 'manutencao' && (
-              <ManutencaoView equipments={equipments} equipamentoObra={equipamentoObra} />
+              <ManutencaoView equipments={equipmentsOperacionais} equipamentoObra={equipamentoObraOperacional} />
             )}
             {activeTab === 'controle-avarias' && (
               <ControleAvariasView
-                equipments={equipments}
+                equipments={equipmentsOperacionais}
                 works={works}
-                avarias={avarias}
+                avarias={avariasOperacionais}
               />
             )}
             {activeTab === 'obras' && <WorksView works={works} />}
             {activeTab === 'planejamento' && (
               <PlanningView
-                equipments={equipments.items}
+                equipments={equipmentsOperacionais.items}
                 works={works.items}
-                allocations={allocations}
+                allocations={allocationsOperacionais}
               />
             )}
             {activeTab === 'previsao' && (
@@ -130,14 +155,14 @@ function AppShell() {
             )}
             {activeTab === 'tabela-locacao' && (
               <TabelaLocacaoView
-                equipments={equipments}
+                equipments={equipmentsOperacionais}
                 works={works}
                 tabelaLocacao={tabelaLocacao}
-                equipamentoObra={equipamentoObra}
+                equipamentoObra={equipamentoObraOperacional}
               />
             )}
             {activeTab === 'mao-de-obra' && (
-              <MaoDeObraView maoDeObra={maoDeObra} equipamentoObra={equipamentoObra} />
+              <MaoDeObraView maoDeObra={maoDeObra} equipamentoObra={equipamentoObraOperacional} />
             )}
           </motion.div>
         </AnimatePresence>

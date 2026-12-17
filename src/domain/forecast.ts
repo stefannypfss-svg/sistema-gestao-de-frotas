@@ -306,7 +306,13 @@ export function computeForecastFromEquipObra(
       const valor = valorMap.get(`${eq.descricao}||${obra}`) ?? 0;
 
       const mobDate = registro.dataMobilizacao ? parseDateLocal(registro.dataMobilizacao) : periodos[0].inicio;
-      const desmobDate = registro.dataDesmobilizacao ? parseDateLocal(registro.dataDesmobilizacao) : null;
+      // Vendido: a receita para na data da venda (ou na desmobilização, se vier antes).
+      const datasDeSaida = [registro.dataDesmobilizacao, eq.statusGeral === 'Vendido' ? eq.dataVenda : undefined]
+        .filter((d): d is string => !!d)
+        .map((d) => parseDateLocal(d));
+      const desmobDate = datasDeSaida.length > 0
+        ? datasDeSaida.reduce((a, b) => (a < b ? a : b))
+        : null;
 
       const monthlyValues = periodos.map<MonthlyValue>(({ inicio: startM, fim: endM }) => {
         // Sem valor ou ainda não mobilizado

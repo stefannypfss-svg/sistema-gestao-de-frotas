@@ -235,10 +235,15 @@ export function TechnicalEditModal({ equipment, onSave, onClose }: Props) {
             <Field label="Status Geral">
               <Sel
                 value={form.statusGeral ?? ''}
-                onChange={(v) => set({ statusGeral: v })}
-                options={['', 'A disposição', 'A Venda', 'Uso interno']}
+                onChange={(v) => set(v === 'Vendido' ? { statusGeral: v } : { statusGeral: v, dataVenda: undefined })}
+                options={['', 'A disposição', 'A Venda', 'Uso interno', 'Vendido']}
               />
             </Field>
+            {form.statusGeral === 'Vendido' && (
+              <Field label="Data da venda">
+                <Input type="date" value={form.dataVenda ?? ''} onChange={(v) => set({ dataVenda: v })} />
+              </Field>
+            )}
             <Field label="Situação">
               <Sel
                 value={form.situacao}
