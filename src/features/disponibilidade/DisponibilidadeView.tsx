@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useRef, useEffect, useCallback } from 'react';
+import React, { useMemo, useState, useRef, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { format, addDays, subDays, eachDayOfInterval } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { Download, X, Clock, AlertTriangle, ChevronDown, ArrowUp, ArrowDown, ArrowUpDown, Info } from 'lucide-react';
@@ -6,7 +6,7 @@ import { Equipment, EquipamentoObra, DisponibilidadeRecord, DisponibilidadeStatu
 import { Collection } from '../../hooks/useCollection';
 import { useDisponibilidadeLazy } from '../../hooks/useDisponibilidadeLazy';
 import { fetchUltimosRegistros, fetchUltimoRegistroAntes } from '../../services';
-import { lerHistoricoObra, invalidarHistoricoObra, ResumoHistorico } from '../../services/disponibilidadeHistorico';
+import { assinarResumos, lerSnapshotResumos, atualizarResumos, marcarResumoDesatualizado } from '../../services/disponibilidadeResumo';
 import { useEventosManutencaoTodos } from '../../hooks/useEventosManutencaoTodos';
 import { construirInfoExclusao, diaMDeveDescontar, periodoMedicaoAtual, periodoMedicaoDoRotulo, PeriodoMedicao } from '../../domain/forecast';
 import {
@@ -53,9 +53,9 @@ const MES_ROTULO_ATUAL = PERIODO_ATUAL.rotulo.getMonth() + 1;
 const MES_LABELS = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
 
 /**
- * Início do período de medição corrente. Dele em diante a tela lê os dias
- * normalmente (assinatura); o que é ANTERIOR, pro indicador "desde a obra",
- * vem resumido do servidor (ver `services/disponibilidadeHistorico.ts`).
+ * Início do período de medição corrente: o resumo "desde a obra" cobre tudo
+ * ANTES dele (ver `services/disponibilidadeResumo.ts`); dele em diante a tela
+ * lê os dias normalmente.
  */
 const INICIO_PERIODO_ATUAL_STR = format(PERIODO_ATUAL.inicio, 'yyyy-MM-dd');
 
@@ -75,7 +75,7 @@ interface ColunaPct {
   dica: string;
   /** Deslocamento do `sticky`. */
   left: number;
-  /** Dias que entram na conta; ausente = "desde a obra" (cada equipamento tem o seu início). */
+  /** Dias que entram na conta; ausente = "desde a obra" (resumo + período corrente). */
   dias?: Set<string>;
 }
 
@@ -111,11 +111,8 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
   const [filterDays, setFilterDays]     = useState<Set<string>>(new Set());
   const [dayPickerOpen, setDayPickerOpen] = useState(false);
   const [sortPct, setSortPct]           = useState<{ col: string; dir: 'asc' | 'desc' } | null>(null);
-  // Histórico (antes do período de medição corrente) pro "% desde a obra",
-  // resumido no servidor — `histVersao` força refazer após editar um dia antigo.
-  const [histBruto, setHistBruto]       = useState<Map<string, ResumoHistorico>>(new Map());
-  const [histErro, setHistErro]         = useState<string | null>(null);
-  const [histVersao, setHistVersao]     = useState(0);
+  const [atualizandoResumo, setAtualizandoResumo] = useState<{ feitos: number; total: number } | null>(null);
+  const [erroResumo, setErroResumo] = useState<string | null>(null);
   const [editing, setEditing]           = useState<{ prefixo: string; date: string } | null>(null);
   const [hoveredRow, setHoveredRow]     = useState<string | null>(null);
   const [timeDraft, setTimeDraft]       = useState<{ horaInicio: string; horaFim: string }>({ horaInicio: '', horaFim: '' });
@@ -196,71 +193,58 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
 
   /* ── Leitura de disponibilidade ───────────────────────────────── */
 
-  // "Desde a obra": cada equipamento conta a partir da mobilização na obra
-  // atual (sem a data, desde o 1º apontamento que existir). Só os dias com
-  // apontamento entram, então mobilização ou 1º apontamento dá o mesmo número.
-  // Pra não ler meses de documentos, a assinatura cobre só os períodos em tela
-  // + o período de medição corrente; o que vem antes é contado no servidor
-  // (ver `historicoObra`).
+  // "Desde a obra" = resumo gravado (tudo antes do período corrente, 1 leitura
+  // por equipamento) + os dias do período corrente em diante, vindos da
+  // assinatura — por isso a janela sempre inclui [início do período corrente, hoje].
   const inicioObraPorPrefixo = useMemo(() => {
     const m = new Map<string, string>();
     activeRegistros.forEach((r) => m.set(r.prefixo, r.dataMobilizacao?.slice(0, 10) ?? ''));
     return m;
   }, [activeRegistros]);
 
-  const menorData = (...datas: string[]) => datas.reduce((a, b) => (a < b ? a : b));
-  const maiorData = (...datas: string[]) => datas.reduce((a, b) => (a > b ? a : b));
-  const janelaIni = menorData(days[0], INICIO_PERIODO_ATUAL_STR);
-  const janelaFim = maiorData(days[days.length - 1], TODAY_STR);
+  const janelaIni = days[0] < INICIO_PERIODO_ATUAL_STR ? days[0] : INICIO_PERIODO_ATUAL_STR;
+  const ultimoDia = days[days.length - 1];
+  const janelaFim = ultimoDia > TODAY_STR ? ultimoDia : TODAY_STR;
   const disponibilidade = useDisponibilidadeLazy(janelaIni, janelaFim, userLabel);
 
-  const visibleDays = useMemo(
-    () => (filterDays.size > 0 ? days.filter((d) => filterDays.has(d)) : days),
-    [days, filterDays],
+  const { resumos, carregado: resumosCarregados, erro: erroAssinaturaResumo } = useSyncExternalStore(assinarResumos, lerSnapshotResumos);
+
+  // Resumo só vale se fecha no início do período corrente, bate com a
+  // mobilização atual e nenhum dia antigo foi editado depois.
+  const resumoValido = useCallback((prefixo: string) => {
+    const r = resumos.get(prefixo);
+    return !!r && !r.desatualizado && r.ate === INICIO_PERIODO_ATUAL_STR && r.ini === (inicioObraPorPrefixo.get(prefixo) ?? '');
+  }, [resumos, inicioObraPorPrefixo]);
+
+  const semResumoValido = useMemo(
+    () => activeRegistros.filter((r) => !resumoValido(r.prefixo)).map((r) => r.prefixo).sort(),
+    [activeRegistros, resumoValido],
   );
 
-  // Equipamentos ativos sem data de mobilização — o "desde a obra" deles conta desde o 1º apontamento que existir.
-  const semMobilizacao = useMemo(
-    () => activeRegistros.filter((r) => !r.dataMobilizacao).map((r) => r.prefixo).sort(),
-    [activeRegistros],
-  );
+  const handleAtualizarResumos = useCallback(async () => {
+    const pedidos = activeRegistros.map((r) => ({ prefixo: r.prefixo, ini: inicioObraPorPrefixo.get(r.prefixo) ?? '' }));
+    const ok = window.confirm(
+      `Reler o histórico de ${pedidos.length} equipamento(s) pra recalcular o "desde a obra"? Isso lê todos os dias de cada um uma vez (milhares de leituras do Firestore) — faça só quando precisar, de preferência uma vez por período.`,
+    );
+    if (!ok) return;
+    setErroResumo(null);
+    setAtualizandoResumo({ feitos: 0, total: pedidos.length });
+    try {
+      await atualizarResumos(pedidos, INICIO_PERIODO_ATUAL_STR, eventosManutencao, (feitos, total) => setAtualizandoResumo({ feitos, total }));
+    } catch (e) {
+      console.error('[Disponibilidade] falha ao atualizar o histórico da obra:', e);
+      setErroResumo(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAtualizandoResumo(null);
+    }
+  }, [activeRegistros, inicioObraPorPrefixo, eventosManutencao]);
 
-  // Histórico anterior ao período de medição corrente, por equipamento, contado
-  // no servidor e guardado em memória na sessão (só 2 contagens + os dias M por
-  // equipamento — ver `services/disponibilidadeHistorico.ts`).
-  const [histPronto, setHistPronto] = useState(false);
-  useEffect(() => {
-    if (equipamentoObra.loading) return;
-    let cancelado = false;
-    const pedidos = activeRegistros
-      .map((r) => ({ prefixo: r.prefixo, ini: inicioObraPorPrefixo.get(r.prefixo) ?? '' }))
-      .filter((p) => p.ini < INICIO_PERIODO_ATUAL_STR);
-    lerHistoricoObra(pedidos, INICIO_PERIODO_ATUAL_STR)
-      .then((m) => {
-        if (cancelado) return;
-        setHistBruto(m);
-        setHistErro(null);
-        setHistPronto(true);
-      })
-      .catch((e) => {
-        console.error(
-          '[Disponibilidade] falha ao ler o histórico da obra — provável índice composto (prefixo+status+data) ausente. Ver firestore.indexes.json.',
-          e,
-        );
-        if (!cancelado) setHistErro(e instanceof Error ? e.message : String(e));
-      });
-    return () => { cancelado = true; };
-  }, [activeRegistros, inicioObraPorPrefixo, histVersao, equipamentoObra.loading]);
-
-  // Edição de um dia ANTERIOR ao período corrente: o resumo guardado daquele
-  // equipamento deixa de valer. Dias do período corrente já vêm da assinatura.
+  // Edição de um dia ANTERIOR ao período corrente: o resumo daquele equipamento deixa de valer.
   const registrarEdicao = useCallback((prefixo: string, data: string) => {
     if (data >= INICIO_PERIODO_ATUAL_STR) return;
-    invalidarHistoricoObra(prefixo);
-    setHistVersao((v) => v + 1);
+    marcarResumoDesatualizado(prefixo).catch((e) => console.error('[Disponibilidade] falha ao marcar resumo desatualizado:', e));
   }, []);
 
-  // `reconciliarM` que já avisa a coluna "obra" quando mexe num dia antigo.
   const reconciliarMRegistrando = useCallback(
     async (input: Parameters<typeof reconciliarM>[0]) => {
       const resultado = await reconciliarM(input);
@@ -270,8 +254,13 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
     [registrarEdicao],
   );
 
-  // Colunas fixas de "Disp. %": filtro, um mês de medição por coluna (até
-  // MAX_COLUNAS_MEDICAO; acima disso, uma só pro conjunto) e obra.
+  const visibleDays = useMemo(
+    () => (filterDays.size > 0 ? days.filter((d) => filterDays.has(d)) : days),
+    [days, filterDays],
+  );
+
+  // Colunas fixas de "Disp. %": filtro e um mês de medição por coluna (até
+  // MAX_COLUNAS_MEDICAO; acima disso, uma só pro conjunto).
   const colunasPct = useMemo<ColunaPct[]>(() => {
     const intervalo = (g: { rotulo: string; inicio: Date; fim: Date }) =>
       `${g.rotulo} (${format(g.inicio, 'dd/MM/yyyy')} a ${format(g.fim, 'dd/MM/yyyy')})`;
@@ -303,7 +292,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
       chave: 'obra',
       sub: 'obra',
       nome: 'obra',
-      dica: 'Disponibilidade desde a mobilização na obra atual, só nos dias com apontamento',
+      dica: 'Disponibilidade desde a mobilização na obra atual, só nos dias com apontamento (histórico resumido + período corrente)',
     });
     return cols.map((c, i) => ({ ...c, left: 288 + 84 * i }));
   }, [visibleDays, gruposDeDias, days]);
@@ -344,22 +333,6 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
     [disponibilidade.items, eventosManutencao],
   );
 
-  // Histórico antigo (antes do período corrente) já em "ok / total" por
-  // equipamento: dias EO/AO/UG contados no servidor + dias M que a regra não
-  // desconta (Avaria, Preventiva em carência), classificados aqui.
-  const historicoObra = useMemo(() => {
-    const info = construirInfoExclusao([...histBruto.values()].flatMap((h) => h.diasM), eventosManutencao);
-    const out = new Map<string, { ok: number; total: number }>();
-    histBruto.forEach((h, prefixo) => {
-      const okM = h.diasM.filter((d) => {
-        const chave = `${d.prefixo}||${d.data}`;
-        return !diaMDeveDescontar(info.tipoEfetivoPorDia.get(chave) ?? null, info.diaBlocoPorDia.get(chave) ?? 1);
-      }).length;
-      out.set(prefixo, { ok: h.okFixo + okM, total: h.total });
-    });
-    return out;
-  }, [histBruto, eventosManutencao]);
-
   // Só entram no denominador dias que já têm status lançado — dias futuros
   // (ou ainda não preenchidos) não contam contra o equipamento, senão o %
   // despenca artificialmente pra qualquer mês em andamento.
@@ -370,10 +343,8 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
   // `diaMDeveDescontar` usada no cálculo de receita.
   //
   // A mesma regra vale pra todas as colunas de %; só muda o conjunto de dias
-  // (ver `colunasPct`): os dias em tela, cada mês de medição (20 → 19, como na
-  // Previsão) e, na coluna "obra", desde a mobilização do equipamento na obra
-  // atual: dias do período corrente em diante vêm da assinatura, os anteriores
-  // do resumo do servidor (`historicoObra`).
+  // (ver `colunasPct`): os dias em tela e cada mês de medição (20 → 19, como na
+  // Previsão).
   // Sem nenhum dia com registro no conjunto, o valor é `null` (exibe "—").
   const indicadores = useMemo(() => {
     type Contagem = { ok: number; total: number };
@@ -384,8 +355,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
       const c = acc.get(r.prefixo);
       if (!c) return;
       const inicioObra = inicioObraPorPrefixo.get(r.prefixo) ?? '';
-      // Pra "obra", só do período corrente em diante: o que veio antes (a assinatura
-      // pode cobrir um mês mais antigo selecionado) já está no resumo do servidor.
+      // "obra": só do período corrente em diante — o anterior vem do resumo.
       const pertence = colunasPct.map((col) =>
         col.dias ? col.dias.has(r.data) : r.data >= INICIO_PERIODO_ATUAL_STR && r.data >= inicioObra,
       );
@@ -407,14 +377,14 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
       });
     });
 
-    // Soma o histórico anterior ao período corrente (resumido no servidor) na coluna "obra".
+    // Soma o resumo gravado (histórico antes do período corrente) na coluna "obra".
     const iObra = colunasPct.findIndex((c) => c.chave === 'obra');
     if (iObra >= 0) {
-      historicoObra.forEach((h, prefixo) => {
-        const c = acc.get(prefixo);
-        if (!c) return;
-        c[iObra].ok += h.ok;
-        c[iObra].total += h.total;
+      acc.forEach((c, prefixo) => {
+        const r = resumos.get(prefixo);
+        if (!r || !resumoValido(prefixo)) return;
+        c[iObra].ok += r.ok;
+        c[iObra].total += r.total;
       });
     }
 
@@ -424,12 +394,12 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
       colunasPct.forEach((col, i) => {
         linha[col.chave] = c[i].total > 0 ? Math.round((c[i].ok / c[i].total) * 100) : null;
       });
-      // Sem o histórico (ainda carregando ou com erro), "obra" mostraria só o período corrente — melhor "—".
-      if (iObra >= 0 && (!histPronto || histErro)) linha.obra = null;
+      // Sem resumo válido, "obra" mostraria só o período corrente — melhor "—".
+      if (iObra >= 0 && !resumoValido(prefixo)) linha.obra = null;
       out.set(prefixo, linha);
     });
     return out;
-  }, [colunasPct, activeRegistros, disponibilidade.items, infoExclusao, inicioObraPorPrefixo, historicoObra, histPronto, histErro]);
+  }, [colunasPct, activeRegistros, disponibilidade.items, infoExclusao, inicioObraPorPrefixo, resumos, resumoValido]);
 
   // Ordenação por uma das colunas fixas de % — independente da ordem
   // alfabética padrão de `filteredRows`, só entra em ação quando o usuário
@@ -769,14 +739,14 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
                   <p>
                     Percentual de dias em que o equipamento ficou em uso, são considerados
                     os seguintes status: <b>EO</b> (Em Operação), <b>AO</b> (Apoio Oficina) ou <b>UG</b> (Uso Gerencial).
-                    Há três colunas, com a mesma regra e períodos diferentes:
+                    Há colunas com a mesma regra e períodos diferentes:
                   </p>
                   <ul className="list-disc pl-4 space-y-1">
                     <li><b>filtro</b> — os dias em tela (Ano, Mês de medição e Dias).</li>
+                    <li><b>obra</b> — desde a mobilização do equipamento na obra atual: histórico resumido (gravado ao clicar em "Atualizar histórico") + período de medição corrente. Sem resumo válido, mostra "—".</li>
                     <li><b>medição</b> — cada mês de medição selecionado ganha a sua coluna (até {MAX_COLUNAS_MEDICAO}), do dia 20 ao 19 como na Previsão, ignorando o filtro de Dias.</li>
-                    <li><b>obra</b> — desde a mobilização do equipamento na obra atual. O histórico antigo é contado no servidor e guardado até recarregar a página; dias editados depois disso recalculam o equipamento.</li>
                   </ul>
-                  <p className="font-semibold text-gray-700">Regras (valem para as três):</p>
+                  <p className="font-semibold text-gray-700">Regras (valem para todas):</p>
                   <ul className="list-disc pl-4 space-y-1">
                     <li>Só entram na conta dias que já têm status lançado, dias futuros ou ainda sem registro não contam contra o equipamento.</li>
                     <li>Dia de manutenção (M) classificado como Avaria nunca desconta do %.</li>
@@ -993,19 +963,27 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
           {gruposDeDias.length > MAX_COLUNAS_MEDICAO && ` Com mais de ${MAX_COLUNAS_MEDICAO} meses, a medição aparece numa coluna só.`}
         </p>
 
-        {histErro && (
-          <p className="basis-full flex items-start gap-1.5 text-[11px] text-amber-700">
+
+        {(erroResumo || erroAssinaturaResumo) && (
+          <p className="basis-full flex items-start gap-1.5 text-[11px] text-red-700">
             <AlertTriangle size={12} className="shrink-0 mt-0.5" />
-            <span>
-              Não foi possível ler o histórico pra coluna "obra". Se o índice (prefixo + status + data) ainda está
-              "Criando" no Firebase Console, espere ficar "Ativado" e recarregue. Erro: <span className="break-all">{histErro}</span>
-            </span>
+            <span className="break-all">Histórico da obra: {erroResumo ?? erroAssinaturaResumo}</span>
           </p>
         )}
-        {semMobilizacao.length > 0 && (
-          <p className="basis-full text-[11px] text-amber-700" title={semMobilizacao.join(', ')}>
-            {semMobilizacao.length} equipamento(s) sem data de mobilização — na coluna "obra" contam desde o 1º apontamento
-            que existir ({semMobilizacao.slice(0, 8).join(', ')}{semMobilizacao.length > 8 ? '…' : ''}).
+        {resumosCarregados && !erroAssinaturaResumo && semResumoValido.length > 0 && (
+          <p className="basis-full flex flex-wrap items-center gap-2 text-[11px] text-amber-700" title={semResumoValido.join(', ')}>
+            <AlertTriangle size={12} className="shrink-0" />
+            <span>
+              {semResumoValido.length} equipamento(s) sem histórico válido na coluna "obra" ({semResumoValido.slice(0, 8).join(', ')}{semResumoValido.length > 8 ? '…' : ''}).
+            </span>
+            <button
+              type="button"
+              onClick={handleAtualizarResumos}
+              disabled={!!atualizandoResumo}
+              className="font-semibold underline disabled:opacity-50 disabled:no-underline"
+            >
+              {atualizandoResumo ? `Atualizando… ${atualizandoResumo.feitos}/${atualizandoResumo.total}` : 'Atualizar histórico'}
+            </button>
           </p>
         )}
       </div>
@@ -1113,7 +1091,7 @@ export function DisponibilidadeView({ equipments, equipamentoObra }: Props) {
                           {eq?.descricao ?? r.prefixo}
                         </span>
                       </td>
-                      {/* % Disponibilidade (filtro, medição corrente e obra) */}
+                      {/* % Disponibilidade (filtro, meses de medição e obra) */}
                       {colunasPct.map(({ chave, left }) => {
                         const pct = ind?.[chave] ?? null;
                         return (
