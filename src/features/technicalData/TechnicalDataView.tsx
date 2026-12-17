@@ -114,8 +114,7 @@ export function TechnicalDataView({ equipments }: Props) {
   async function handleSave(updated: Equipment) {
     if (creating) {
       if (items.some((e) => e.prefixo === updated.prefixo)) {
-        alert('Prefixo já cadastrado!');
-        return;
+        throw new Error('Prefixo já cadastrado!');
       }
       await equipments.create(updated);
       setCreating(false);
