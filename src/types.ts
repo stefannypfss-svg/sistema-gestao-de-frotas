@@ -33,6 +33,8 @@ export interface Equipment {
   ativo: boolean;
   // Dados técnicos / financeiros (importados da planilha)
   statusGeral?: string;
+  /** Data da venda (yyyy-MM-dd), quando o Status Geral é "Vendido" — a Previsão para de contar receita a partir dela. */
+  dataVenda?: string;
   tipoContrato?: string;
   empresaAquisidora?: string;
   valorCompra?: number;

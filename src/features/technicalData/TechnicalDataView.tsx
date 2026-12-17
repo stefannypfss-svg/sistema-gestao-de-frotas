@@ -1,10 +1,12 @@
 import { useState, useMemo } from 'react';
-import { Search, ChevronDown, ChevronUp, Pencil, Trash2, Plus } from 'lucide-react';
+import { Search, ChevronDown, ChevronUp, Pencil, Trash2, Plus, History } from 'lucide-react';
 import { Equipment } from '../../types';
 import { Collection } from '../../hooks/useCollection';
 import { cn } from '../../lib/utils';
 import { FilterSelect } from '../../components/ui';
 import { TechnicalEditModal } from './TechnicalEditModal';
+import { EquipmentHistoryDrawer } from '../disponibilidade/EquipmentHistoryDrawer';
+import { STATUS_GERAL_OPCOES, STATUS_GERAL_VENDIDO } from '../../lib/equipamentosVendidos';
 
 interface Props {
   equipments: Collection<Equipment>;
@@ -42,7 +44,9 @@ function Cell({ value, mono = false }: { value?: string | number | null; mono?: 
 function StatusGeral({ value }: { value?: string }) {
   if (!value) return <td className="px-3 py-2.5 border-b border-gray-100"><span className="text-gray-300 text-[12px]">—</span></td>;
   const color =
-    value === 'A Venda'
+    value === STATUS_GERAL_VENDIDO
+      ? 'bg-gray-100 text-gray-600 border-gray-300'
+      : value === 'A Venda'
       ? 'bg-orange-50 text-orange-700 border-orange-200'
       : value === 'Uso interno'
       ? 'bg-blue-50 text-blue-700 border-blue-200'
@@ -60,6 +64,8 @@ export function TechnicalDataView({ equipments }: Props) {
   const [search, setSearch] = useState('');
   const [filterGrupo, setFilterGrupo] = useState('');
   const [filterFamilia, setFilterFamilia] = useState('');
+  const [filterStatusGeral, setFilterStatusGeral] = useState('');
+  const [historyDrawer, setHistoryDrawer] = useState<{ prefixo: string; descricao: string } | null>(null);
   const [activeSection, setActiveSection] = useState<SectionKey>('identificacao');
   const [sortField, setSortField] = useState<keyof Equipment>('prefixo');
   const [sortAsc, setSortAsc] = useState(true);
@@ -81,6 +87,8 @@ export function TechnicalDataView({ equipments }: Props) {
       .filter((e) => {
         if (filterGrupo && e.grupoEquipamento !== filterGrupo) return false;
         if (filterFamilia && e.familia !== filterFamilia) return false;
+        // Vendidos só aparecem quando o filtro "Vendido" é escolhido.
+        if (filterStatusGeral ? (e.statusGeral ?? '') !== filterStatusGeral : e.statusGeral === STATUS_GERAL_VENDIDO) return false;
         if (!q) return true;
         return (
           e.prefixo.toLowerCase().includes(q) ||
@@ -96,7 +104,7 @@ export function TechnicalDataView({ equipments }: Props) {
         const bv = String(b[sortField] ?? '');
         return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
       });
-  }, [items, search, filterGrupo, filterFamilia, sortField, sortAsc]);
+  }, [items, search, filterGrupo, filterFamilia, filterStatusGeral, sortField, sortAsc]);
 
   function toggleSort(field: keyof Equipment) {
     if (sortField === field) setSortAsc((v) => !v);
@@ -178,6 +186,12 @@ export function TechnicalDataView({ equipments }: Props) {
             value={filterFamilia}
             onChange={setFilterFamilia}
             options={familias.map((f) => ({ value: f, label: f }))}
+          />
+          <FilterSelect
+            placeholder="Todos (sem vendidos)"
+            value={filterStatusGeral}
+            onChange={setFilterStatusGeral}
+            options={STATUS_GERAL_OPCOES.map((s) => ({ value: s, label: s }))}
           />
         </div>
       </div>
@@ -392,6 +406,13 @@ export function TechnicalDataView({ equipments }: Props) {
                       ) : (
                         <div className="flex items-center gap-1.5">
                           <button
+                            onClick={() => setHistoryDrawer({ prefixo: e.prefixo, descricao: e.descricao })}
+                            title="Histórico de manutenção"
+                            className="p-1.5 text-gray-400 hover:text-brand hover:bg-brand/5 rounded-lg transition-colors"
+                          >
+                            <History size={13} />
+                          </button>
+                          <button
                             onClick={() => setEditing(e)}
                             title="Editar"
                             className="p-1.5 text-gray-400 hover:text-brand hover:bg-brand/5 rounded-lg transition-colors"
@@ -415,6 +436,14 @@ export function TechnicalDataView({ equipments }: Props) {
           </table>
         </div>
       </div>
+
+      {historyDrawer && (
+        <EquipmentHistoryDrawer
+          prefixo={historyDrawer.prefixo}
+          descricao={historyDrawer.descricao}
+          onClose={() => setHistoryDrawer(null)}
+        />
+      )}
 
       {/* Modal editar / criar */}
       {(editing || creating) && (
